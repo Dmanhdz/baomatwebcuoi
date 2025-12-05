@@ -22,13 +22,17 @@ if (!fs.existsSync(logsDir)) {
 }
 
 // Logger that writes a clean, Fail2ban-friendly line for failed logins.
+// [FIXED] Sử dụng timezone Asia/Ho_Chi_Minh để đồng bộ với Fail2ban
 // Example line:
-// [2023-10-27 10:00:00] - Failed login: admin from IP: 192.168.1.5
+// [2023-10-27T10:00:00] - Failed login: admin from IP: 192.168.1.5
 const failedLoginLogger = winston.createLogger({
   level: 'info',
   format: winston.format.combine(
-    winston.format.timestamp({ format: 'YYYY-MM-DD HH:mm:ss' }),
-    winston.format.printf(({ timestamp, message }) => `[${timestamp}] - ${message}`)
+    // [FIXED] Custom format để dùng local time thay vì UTC
+    winston.format.printf(({ message }) => {
+      const timestamp = getLocalTime();
+      return `[${timestamp}] - ${message}`;
+    })
   ),
   transports: [
     new winston.transports.File({
@@ -38,11 +42,12 @@ const failedLoginLogger = winston.createLogger({
 });
 
 // ========== CONFIG ==========
+// [DEMO] Layer 1: Soft Ban (Cảnh cáo) - Application Layer Protection
 // Sliding window brute-force protection: attempts reset after falling outside ATTEMPT_WINDOW_MS
-const MAX_ATTEMPTS_PER_IP = 5;           // số lần sai tối đa mỗi IP trong ATTEMPT_WINDOW_MS
-const MAX_ATTEMPTS_PER_USER = 5;         // số lần sai tối đa mỗi user trong ATTEMPT_WINDOW_MS
-const BLOCK_TIME_MS = 60 * 1000;         // thời gian block khi vượt ngưỡng (1 phút)
-const ATTEMPT_WINDOW_MS = 10 * 60 * 1000; // sliding window: 10 phút (timestamp cũ được xóa tự động)
+const MAX_ATTEMPTS_PER_IP = 3;           // [DEMO] Ngưỡng kích hoạt Soft Ban: 3 lần sai → chặn 10s
+const MAX_ATTEMPTS_PER_USER = 3;         // [DEMO] Ngưỡng kích hoạt Soft Ban: 3 lần sai → chặn 10s
+const BLOCK_TIME_MS = 10 * 1000;         // [DEMO] Thời gian Soft Ban: 10 giây (đủ ngắn để demo không chờ lâu)
+const ATTEMPT_WINDOW_MS = 120 * 1000;    // [DEMO] Cửa sổ nhớ lỗi: 2 phút (phải đủ dài để Fail2ban gom đủ 5 log cho Hard Ban)
 
 // In-memory store for demo. For production use Redis (persist + multi-instance)
 // Structure:
@@ -62,6 +67,15 @@ const store = {
  * Priority: x-forwarded-for (reverse proxy) > req.ip > req.socket.remoteAddress
  * Normalize IPv6 loopback (::1 or ::ffff:127.0.0.1) to 127.0.0.1 for readability
  */
+/**
+ * Get local time in Asia/Ho_Chi_Minh timezone
+ * Returns format: YYYY-MM-DDTHH:mm:ss (ISO-like but local time)
+ * [FIXED] Đồng bộ múi giờ với Fail2ban để log khớp nhau
+ */
+function getLocalTime() {
+  return new Date().toLocaleString('sv-SE', { timeZone: 'Asia/Ho_Chi_Minh' }).replace(' ', 'T');
+}
+
 function getClientIp(req) {
   const forwarded = req.headers['x-forwarded-for'];
   let ip;
@@ -221,31 +235,46 @@ function handleLogin(req, res) {
   const password = (req.body && req.body.password) || '';
   const { ip, now } = req.brute;
 
+  // ============ AUTHENTICATION CHECK ============
+  const ok = username === DEMO_USER.username && password === DEMO_USER.password;
+
   // ============ CHECK BLOCKING ============
-  // Check if IP is blocked
-  if (isIpBlocked(ip, now)) {
+  // Check if IP is blocked (after auth check to still record attempts)
+  const ipCurrentlyBlocked = isIpBlocked(ip, now);
+  if (ipCurrentlyBlocked && !ok) {
+    // IP is blocked AND authentication failed - record attempt and return block message
     const blockedSecsIp = getIpBlockedSecsRemaining(ip, now);
-    appendLog(`[${new Date().toISOString()}] BLOCKED_IP ip=${ip} user=${username} remainingSecs=${blockedSecsIp}\n`);
+    
+    // Still record attempt even if blocked (to detect Fail2ban threshold)
+    const ipAttemptCount = recordIpAttempt(ip, now);
+    appendLog(`[${getLocalTime()}] FAILED ip=${ip} user=${username} ipAttempts=${ipAttemptCount} (IP already blocked)\n`); // [FIXED] Dùng local time
+    failedLoginLogger.info(`Failed login: ${username} from IP: ${ip}`);
+    
+    // [FIXED] Detect when reaching Fail2ban threshold (5 failed attempts) - Visual feedback for demo
+    if (ipAttemptCount === 5) {
+      console.log("\x1b[31m[FAIL2BAN TRIGGERED] IP is being banned for 20s at Network Layer!\x1b[0m");
+    }
+    
+    appendLog(`[${getLocalTime()}] BLOCKED_IP ip=${ip} user=${username} remainingSecs=${blockedSecsIp}\n`); // [FIXED] Dùng local time
     return res.status(429).json({
       message: `IP bị khóa tạm thời.`,
       reason: 'ip_blocked',
       blockedFor: blockedSecsIp,
     });
   }
+  
+  // If IP is blocked but authentication succeeded, allow login and reset (fall through to success handler)
 
   // Check if username is blocked
   if (isUserBlocked(username, now)) {
     const blockedSecsUser = getUserBlockedSecsRemaining(username, now);
-    appendLog(`[${new Date().toISOString()}] BLOCKED_USER ip=${ip} user=${username} remainingSecs=${blockedSecsUser}\n`);
+    appendLog(`[${getLocalTime()}] BLOCKED_USER ip=${ip} user=${username} remainingSecs=${blockedSecsUser}\n`); // [FIXED] Dùng local time
     return res.status(429).json({
       message: `Tài khoản bị khóa tạm thời.`,
       reason: 'user_blocked',
       blockedFor: blockedSecsUser,
     });
   }
-
-  // ============ AUTHENTICATION CHECK ============
-  const ok = username === DEMO_USER.username && password === DEMO_USER.password;
 
   if (!ok) {
     // Record attempt for both IP and username (sliding window)
@@ -256,15 +285,20 @@ function handleLogin(req, res) {
     const userTriesLeft = Math.max(0, MAX_ATTEMPTS_PER_USER - userAttemptCount);
 
     // Log failed attempt (structured format for analysis)
-    appendLog(`[${new Date().toISOString()}] FAILED ip=${ip} user=${username} ipAttempts=${ipAttemptCount} userAttempts=${userAttemptCount}\n`);
+    appendLog(`[${getLocalTime()}] FAILED ip=${ip} user=${username} ipAttempts=${ipAttemptCount} userAttempts=${userAttemptCount}\n`); // [FIXED] Dùng local time
     // Also log in Fail2ban-friendly format via Winston
-    // Example: [2023-10-27 10:00:00] - Failed login: admin from IP: 192.168.1.5
+    // Example: [2023-10-27T10:00:00] - Failed login: admin from IP: 192.168.1.5
     failedLoginLogger.info(`Failed login: ${username} from IP: ${ip}`);
+
+    // [FIXED] Detect when reaching Fail2ban threshold (5 failed attempts) - Visual feedback for demo
+    if (ipAttemptCount === 5) {
+      console.log("\x1b[31m[FAIL2BAN TRIGGERED] IP is being banned for 20s at Network Layer!\x1b[0m");
+    }
 
     // Check if IP should be blocked after this attempt
     if (ipAttemptCount >= MAX_ATTEMPTS_PER_IP) {
       store.ipBlocked[ip] = now + BLOCK_TIME_MS;
-      appendLog(`[${new Date().toISOString()}] BLOCK_IP ip=${ip} user=${username} duration=${BLOCK_TIME_MS/1000}s\n`);
+      appendLog(`[${getLocalTime()}] BLOCK_IP ip=${ip} user=${username} duration=${BLOCK_TIME_MS/1000}s\n`); // [FIXED] Dùng local time
       return res.status(429).json({
         message: `IP quá nhiều lần sai. IP bị khóa.`,
         reason: 'ip_exceeded',
@@ -276,7 +310,7 @@ function handleLogin(req, res) {
     // Check if username should be blocked after this attempt
     if (userAttemptCount >= MAX_ATTEMPTS_PER_USER) {
       store.userBlocked[username] = now + BLOCK_TIME_MS;
-      appendLog(`[${new Date().toISOString()}] BLOCK_USER ip=${ip} user=${username} duration=${BLOCK_TIME_MS/1000}s\n`);
+      appendLog(`[${getLocalTime()}] BLOCK_USER ip=${ip} user=${username} duration=${BLOCK_TIME_MS/1000}s\n`); // [FIXED] Dùng local time
       return res.status(429).json({
         message: `Tài khoản quá nhiều lần sai. Tài khoản bị khóa.`,
         reason: 'user_exceeded',
@@ -303,7 +337,7 @@ function handleLogin(req, res) {
   delete store.userBlocked[username];
 
   // Log successful login
-  appendLog(`[${new Date().toISOString()}] SUCCESS ip=${ip} user=${username}\n`);
+  appendLog(`[${getLocalTime()}] SUCCESS ip=${ip} user=${username}\n`); // [FIXED] Dùng local time
 
   return res.json({ message: 'Đăng nhập thành công!', authenticated: true });
 }
@@ -319,7 +353,7 @@ app.get('/_status', (req, res) => {
   const ip = getClientIp(req);
   const now = Date.now();
   res.json({
-    now: new Date().toISOString(),
+    now: getLocalTime(), // [FIXED] Dùng local time
     clientIp: ip,
     store: {
       ipAttempts: store.ipAttempts,

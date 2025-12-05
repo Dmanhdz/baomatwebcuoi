@@ -6,9 +6,10 @@ filter   = node-login
 # docker-compose maps ./logs on the host to /var/log/web-app in the Fail2ban container.
 logpath  = /var/log/web-app/failed.log
 
-maxretry = 5
-findtime = 600
-bantime  = 60
+# [DEMO] Layer 2: Hard Ban (Firewall Drop) - Network Layer Protection
+maxretry = 5   # [DEMO] Tổng số lần sai để kích hoạt Hard Ban: 3 lần đầu (Soft Ban) + 2 lần sau = 5
+findtime = 120 # [DEMO] Phải khớp hoặc lớn hơn ATTEMPT_WINDOW_MS (2 phút) để gom đủ 5 log
+bantime  = 20  # [DEMO] Thời gian chặn mạng: 20 giây (Firewall IPTables drop - web "chết" hẳn)
 
-backend  = auto
+backend  = polling  # [FIXED] Bắt buộc dùng polling trên Docker Windows để đọc được thay đổi file log
 action   = iptables-allports
